@@ -1,6 +1,25 @@
 from datetime import datetime
+from typing import Generic, TypeVar
 
-from pydantic import BaseModel, ConfigDict
+from pydantic import BaseModel, ConfigDict, Field
+
+T = TypeVar("T")
+
+
+class PaginationMeta(BaseModel):
+    page: int
+    per_page: int
+    total: int
+    total_pages: int
+    has_next: bool
+    has_prev: bool
+
+
+class PaginatedResponse(BaseModel, Generic[T]):
+    model_config = ConfigDict(from_attributes=True)
+
+    data: list[T]
+    meta: PaginationMeta
 
 
 class FileItem(BaseModel):
@@ -12,16 +31,16 @@ class FileItem(BaseModel):
     mime_type: str
     size: int
     processing_status: str
-    scan_status: str | None
-    scan_details: str | None
-    metadata_json: dict | None
-    requires_attention: bool
+    scan_status: str | None = None
+    scan_details: str | None = None
+    metadata_json: dict | None = None
+    requires_attention: bool = False
     created_at: datetime
     updated_at: datetime
 
 
 class FileUpdate(BaseModel):
-    title: str
+    title: str = Field(..., min_length=1, max_length=255)
 
 
 class AlertItem(BaseModel):
