@@ -1,122 +1,31 @@
 import asyncio
-import os
-from pathlib import Path
-from celery import Celery
-from sqlalchemy.ext.asyncio import create_async_engine, async_sessionmaker
-from src.models import Alert, StoredFile
-from src.service import STORAGE_DIR, DB_URL
+import logging
+from typing import Any
 
-REDIS_URL = os.environ.get("REDIS_URL", "redis://backend-redis:6379/0")
-_worker_loop: asyncio.AbstractEventLoop | None = None
+from src.celery import celery_app
+from src.database import AsyncSessionLocal
+from src.services.scan_service import process_file_sequential
 
-
-def run_in_worker_loop(coroutine):
-    global _worker_loop
-    if _worker_loop is None or _worker_loop.is_closed():
-        _worker_loop = asyncio.new_event_loop()
-        asyncio.set_event_loop(_worker_loop)
-    return _worker_loop.run_until_complete(coroutine)
+logger = logging.getLogger(__name__)
 
 
-celery_app = Celery("file_tasks", broker=REDIS_URL, backend=REDIS_URL)
-engine = create_async_engine(DB_URL)
-async_session_maker = async_sessionmaker(engine, expire_on_commit=False)
+@celery_app.task(bind=True, max_retries=3, default_retry_delay=60)
+def process_file_async(self, file_id: str) -> dict[str, Any]:
+    try:
+
+        async def _process():
+            async with AsyncSessionLocal() as session:
+                await process_file_sequential(session, file_id)
+
+        asyncio.run(_process())
+        logger.info(f"Successfully processed file: {file_id}")
+        return {"status": "success", "file_id": file_id}
+
+    except Exception as exc:
+        logger.error(f"Error processing file {file_id}: {exc}", exc_info=True)
+        raise self.retry(exc=exc)
 
 
-async def _scan_file_for_threats(file_id: str) -> None:
-    async with async_session_maker() as session:
-        file_item = await session.get(StoredFile, file_id)
-        if not file_item:
-            return
-
-        file_item.processing_status = "processing"
-        reasons: list[str] = []
-        extension = Path(file_item.original_name).suffix.lower()
-
-        if extension in {".exe", ".bat", ".cmd", ".sh", ".js"}:
-            reasons.append(f"suspicious extension {extension}")
-
-        if file_item.size > 10 * 1024 * 1024:
-            reasons.append("file is larger than 10 MB")
-
-        if extension == ".pdf" and file_item.mime_type not in {"application/pdf", "application/octet-stream"}:
-            reasons.append("pdf extension does not match mime type")
-
-        file_item.scan_status = "suspicious" if reasons else "clean"
-        file_item.scan_details = ", ".join(reasons) if reasons else "no threats found"
-        file_item.requires_attention = bool(reasons)
-        await session.commit()
-
-    extract_file_metadata.delay(file_id)
-
-
-async def _extract_file_metadata(file_id: str) -> None:
-    async with async_session_maker() as session:
-        file_item = await session.get(StoredFile, file_id)
-        if not file_item:
-            return
-
-        stored_path = STORAGE_DIR / file_item.stored_name
-        if not stored_path.exists():
-            file_item.processing_status = "failed"
-            file_item.scan_status = file_item.scan_status or "failed"
-            file_item.scan_details = "stored file not found during metadata extraction"
-            await session.commit()
-            send_file_alert.delay(file_id)
-            return
-
-        metadata = {
-            "extension": Path(file_item.original_name).suffix.lower(),
-            "size_bytes": file_item.size,
-            "mime_type": file_item.mime_type,
-        }
-
-        if file_item.mime_type.startswith("text/"):
-            content = stored_path.read_text(encoding="utf-8", errors="ignore")
-            metadata["line_count"] = len(content.splitlines())
-            metadata["char_count"] = len(content)
-        elif file_item.mime_type == "application/pdf":
-            content = stored_path.read_bytes()
-            metadata["approx_page_count"] = max(content.count(b"/Type /Page"), 1)
-
-        file_item.metadata_json = metadata
-        file_item.processing_status = "processed"
-        await session.commit()
-
-    send_file_alert.delay(file_id)
-
-
-async def _send_file_alert(file_id: str) -> None:
-    async with async_session_maker() as session:
-        file_item = await session.get(StoredFile, file_id)
-        if not file_item:
-            return
-
-        if file_item.processing_status == "failed":
-            alert = Alert(file_id=file_id, level="critical", message="File processing failed")
-        elif file_item.requires_attention:
-            alert = Alert(
-                file_id=file_id,
-                level="warning",
-                message=f"File requires attention: {file_item.scan_details}",
-            )
-        else:
-            alert = Alert(file_id=file_id, level="info", message="File processed successfully")
-
-        session.add(alert)
-        await session.commit()
-
-
-@celery_app.task
-def scan_file_for_threats(file_id: str) -> None:
-    run_in_worker_loop(_scan_file_for_threats(file_id))
-
-
-@celery_app.task
-def extract_file_metadata(file_id: str) -> None:
-    run_in_worker_loop(_extract_file_metadata(file_id))
-
-
-@celery_app.task
-def send_file_alert(file_id: str) -> None:
-    run_in_worker_loop(_send_file_alert(file_id))
+@celery_app.task(bind=True)
+def health_check(self) -> dict[str, str]:
+    return {"status": "healthy", "worker": self.request.hostname}
